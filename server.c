@@ -1,17 +1,47 @@
 #include "proto.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
+// our zone: everything in front of the suffix is tunnel payload
+// suffix without the trailing root label (the root is the walk's stop byte)
+static const char *const SUFFIX[] = {"t", "htons", "de"};
+#define SUFFIXLEN (sizeof(SUFFIX) / sizeof(SUFFIX[0]))
+
+#define MAXPAYLOAD 146
+// byte = 2^8, base32 = 2^5
+#define MAXB32 ((MAXPAYLOAD * 8 + 4) / 5) // 234: round the last block up
+
 static void usage(const char *program) {
     fprintf(stderr, "usage: %s [port:optional]\n", program);
 }
 
+// compares one wire label against a suffix part, case-insensitively
+// dns names are case-insensitive (a resolver may re-case them), but the bytes
+// in the datagram stay untouched - step 8 echoes the question verbatim
+static int label_eq(const unsigned char *pkt, const label_t *l, const char *s) {
+    size_t slen = strlen(s);
+
+    // length has to match first, a prefix is not a label
+    if (l->len != slen) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < slen; i++) {
+        if (tolower(pkt[l->off + i]) != (unsigned char)s[i]) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 int main(int argc, char *argv[]) {
-    unsigned char q[512], *p = q;
+    unsigned char q[512], b32[MAXB32], *p = q;
 
     int port = 5353;
     if (argc > 2) {
@@ -98,6 +128,8 @@ int main(int argc, char *argv[]) {
         }
 
         // QDCOUNT: 16-bit big-endian field at offset [4..5]
+        // AN/NS/ARCOUNT are not read: a query carries no answer sections and
+        // the trailing EDNS(0) OPT record is simply ignored for now
         uint16_t qdcount = ((uint16_t)q[4] << 8) | q[5];
         if (qdcount != 1) {
             send_error(fd, q, 1, &peer, plen); // FORMERR
@@ -110,6 +142,86 @@ int main(int argc, char *argv[]) {
             send_error(fd, q, 1, &peer, plen); // FORMERR
             continue;
         }
+
+        // after the root label there must be room for QTYPE + QCLASS (4 bytes)
+        // walk_qname ends exactly behind the root, so the question trailer
+        // starts at qname.end: no = n would mean the question is cut off
+        if (qname.end + 4 > (size_t)n) {
+            send_error(fd, q, 1, &peer, plen); // FORMERR
+            continue;
+        }
+
+        // QTYPE: 16-bit big-endian field right after the root label
+        uint16_t qtype = ((uint16_t)q[qname.end] << 8) | q[qname.end + 1];
+
+        // QCLASS: 16-bit big-endian field, directly behind QTYPE
+        uint16_t qclass = ((uint16_t)q[qname.end + 2] << 8) | q[qname.end + 3];
+
+        // we only speak TXT over IN (16 / 1), everything else is not our zone
+        // answer REFUSED instead of guessing (dig asks for A/IN by default)
+        if (qtype != 16 || qclass != 1) {
+            fprintf(stderr, "qtype %u / qclass %u not supported\n", qtype,
+                    qclass);
+            send_error(fd, q, 5, &peer, plen); // REFUSED
+            continue;
+        }
+
+        // suffix check: last three labels must be t / htons / de, the root
+        // label itself is the walk's stop byte and never lands in the list
+        // count < 4 means there is no room left for one payload label
+        if (qname.count < SUFFIXLEN + 1) {
+            fprintf(stderr, "name too short for suffix\n");
+            send_error(fd, q, 5, &peer, plen); // REFUSED
+            continue;
+        }
+
+        // the last three labels are the suffix in wire order, so start SUFFIXLEN
+        // slots before the end and compare forwards
+        int bad = 0;
+        for (size_t i = 0; i < SUFFIXLEN; i++) {
+            label_t *l = &qname.items[qname.count - SUFFIXLEN + i];
+            if (!label_eq(q, l, SUFFIX[i])) {
+                bad = 1;
+                break;
+            }
+        }
+
+        // not our zone: refuse instead of guessing (or forwarding later)
+        if (bad) {
+            fprintf(stderr, "suffix mismatch\n");
+            send_error(fd, q, 5, &peer, plen); // REFUSED
+            continue;
+        }
+
+        // payload = everything in front of the suffix, labels glued back
+        // together without their length bytes (they are framing, not data)
+        // base32 bloat is 8/5: 146 payload bytes become 234 chars, so the
+        // scratch buffer is MAXB32 wide - a smaller one is the classic overflow
+        size_t b32_len = 0;
+        int over = 0;
+
+        for (size_t i = 0; i < qname.count - SUFFIXLEN; i++) {
+            label_t *l = &qname.items[i];
+
+            // the wire can carry more labels than our payload allows
+            if (b32_len + l->len > sizeof(b32)) {
+                over = 1;
+                break;
+            }
+
+            memcpy(b32 + b32_len, q + l->off, l->len);
+            b32_len += l->len;
+        }
+
+        // empty or truncated payload is refused instead of silently trimmed,
+        // else step 6 would decode half a message into garbage bytes
+        if (over || b32_len == 0) {
+            fprintf(stderr, "payload empty or too long\n");
+            send_error(fd, q, 5, &peer, plen); // REFUSED
+            continue;
+        }
+
+        printf("payload: %.*s (%zu chars)\n", (int)b32_len, b32, b32_len);
     }
 
     return 0;
