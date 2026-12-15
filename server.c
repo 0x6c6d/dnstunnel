@@ -21,6 +21,9 @@ static const char *const SUFFIX[] = {"t", "htons", "de"};
 // 512: 12 header + up to 255+4 question + 12 answer fixed (name ptr 2,
 // type 2, class 2, ttl 4, rdlength 2) + 1 txt length byte + 224 data = 508
 #define MAXTXT 224
+// one TXT character string is length-prefixed with a single byte, so 255 is
+// the most a single chunk can carry - longer text goes into several strings
+#define MAXCHUNK 255
 
 // ttl 60: low enough that a resolver does not cache the answer and stall
 // the next message, high enough to be a legal record
@@ -261,7 +264,10 @@ int main(int argc, char *argv[]) {
         //   resolver), opcode is echoed too - opcode is 0 here, the
         //   NOTIMP path above already caught everything else
         //   RCODE stays 0 (NOERROR): the question was answered
-        uint16_t flags = 0x8400 | (q[2] & 0x01); // RD echoed, QR+AA set
+        // RD is a header flag on bit 8 of the flags field, so it has to be
+        // shifted up from byte 2 - without the shift it would land in the
+        // RCODE nibble and turn every reply into a FORMERR
+        uint16_t flags = 0x8400 | (uint16_t)((q[2] & 0x01) << 8); // RD echoed
 
         // TXT content: what the client gets back. Minimum viable = any
         // text, so echo the decoded payload bytes (payload/text_len); the
@@ -288,6 +294,110 @@ int main(int argc, char *argv[]) {
         }
 
         printf("answer: ttl=%d tc=%d text=%zu bytes\n", TTL, tc, text_len);
+
+        // ---------------------------------------------------------------
+        // step 8: build the response
+        // ---------------------------------------------------------------
+        // own buffer, never in place: the request q is still needed for the
+        // echoed question and writing over it would corrupt what we copy
+        unsigned char r[MAXRESP];
+        size_t rlen = 0;
+
+        // header: id verbatim (the client matches on it), flags from step 7,
+        // QDCOUNT is always 1 - the question we echo is the one that came in
+        // ANCOUNT is filled in below, when we know if an answer fits at all
+        // NSCOUNT and ARCOUNT stay 0 (no authority/additional records)
+        r[rlen++] = q[0]; // id high byte, echoed
+        r[rlen++] = q[1]; // id low byte, echoed
+        r[rlen++] = (unsigned char)(flags >> 8);   // flags high: QR AA ...
+        r[rlen++] = (unsigned char)(flags & 0xff); // flags low: RD, rcode 0
+        r[rlen++] = 0x00; // qdcount high
+        r[rlen++] = 0x01; // qdcount low
+        r[rlen++] = 0x00; // ancount high, patched below
+        r[rlen++] = 0x00; // ancount low, patched below
+        memset(r + rlen, 0, 4); // nscount + arcount
+        rlen += 4;
+
+        // question section exactly as received: qname bytes (length bytes and
+        // labels, same case) + QTYPE + QCLASS. a resolver drops a reply whose
+        // question does not match its query, so no re-encoding here
+        size_t qsec = qname.end + 4;
+        memcpy(r + rlen, q + 12, qsec - 12);
+        rlen += qsec - 12;
+
+        // answer record, only when not truncated: tc=1 means header + question
+        // only and ancount stays 0
+        if (!tc) {
+            // name: compression pointer 0xC0 0x0C, backwards to the qname at
+            // offset 12 - the only compression we use, and it is legal even
+            // though the question itself is uncompressed
+            // type 16 = TXT, class 1 = IN, ttl TTL (60), all big endian
+            r[rlen++] = 0xc0;
+            r[rlen++] = 0x0c;
+            r[rlen++] = 0x00;
+            r[rlen++] = 16;
+            r[rlen++] = 0x00;
+            r[rlen++] = 1;
+            r[rlen++] = 0x00;
+            r[rlen++] = 0x00;
+            r[rlen++] = (unsigned char)(TTL >> 8);
+            r[rlen++] = (unsigned char)(TTL & 0xff);
+
+            // rdlength: the TXT rdata is the character strings (1 length byte
+            // each) plus their text - patched after the strings are written,
+            // the space is reserved here (2 bytes)
+            size_t rdlen_at = rlen;
+            r[rlen++] = 0x00; // rdlength high, patched below
+            r[rlen++] = 0x00; // rdlength low, patched below
+            size_t rdata_at = rlen;
+
+            // TXT rdata: one char string holds at most 255 bytes, so the text
+            // is split into chunks of MAXCHUNK (255) - each chunk gets its own
+            // length byte. MAXTXT (224) already keeps us under 512, the split
+            // is only needed for correctness (a >255 length byte would wrap)
+            size_t done = 0;
+            while (done < text_len) {
+                size_t chunk = text_len - done;
+                if (chunk > MAXCHUNK) {
+                    chunk = MAXCHUNK; // 255: max a TXT length byte can carry
+                }
+
+                // length byte + chunk bytes
+                r[rlen++] = (unsigned char)chunk;
+                memcpy(r + rlen, payload + done, chunk);
+                rlen += chunk;
+                done += chunk;
+            }
+
+            // zero payload would leave an empty rdata - a TXT record with no
+            // character string is odd, so emit one empty string (length 0)
+            if (done == 0) {
+                r[rlen++] = 0x00;
+            }
+
+            // patch rdlength now that the real size of the rdata is known
+            size_t rdlen = rlen - rdata_at;
+            r[rdlen_at] = (unsigned char)(rdlen >> 8);
+            r[rdlen_at + 1] = (unsigned char)(rdlen & 0xff);
+
+            // ancount = 1: exactly the one answer built above
+            r[6] = 0x00;
+            r[7] = 0x01;
+        }
+
+        // ---------------------------------------------------------------
+        // step 9: send it back to the peer recvfrom() reported
+        // ---------------------------------------------------------------
+        // exact peer sockaddr_in and the length we actually built (rlen), not
+        // sizeof r - sending 512 bytes for a 60 byte reply looks like junk
+        // trailing data to the resolver. one datagram in, one datagram out,
+        // no state carried into the next iteration
+        if (sendto(fd, r, rlen, 0, (struct sockaddr *)&peer, plen) < 0) {
+            perror("sendto"); // non-fatal: keep serving other queries
+            continue;
+        }
+
+        printf("sent %zu bytes to %s:%u\n", rlen, ip, ntohs(peer.sin_port));
     }
 
     return 0;
