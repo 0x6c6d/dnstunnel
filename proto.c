@@ -1,4 +1,5 @@
 #include "proto.h"
+#include <ctype.h>
 #include <stdint.h>
 
 static const char B32[] = "abcdefghijklmnopqrstuvwxyz234567";
@@ -179,6 +180,56 @@ int walk_qname(const uint8_t *pkt, size_t n, size_t start, qname_t *out) {
     }
 
     return 0;
+}
+
+/*
+ * inverse of b32enc: same lowercase alphabet a-z2-7, no '=' padding
+ * returns the number of bytes written, or -1 on a char outside the alphabet
+ * (or when more bytes would come out than cap allows)
+ */
+ssize_t b32dec(const unsigned char *in, size_t in_len, unsigned char *out,
+               size_t cap) {
+    // Hi -> base32 "jb uq" -> back to 72 105
+    // 4 chars = 4 * 5 bit = 20 bit -> 2 whole bytes, 4 bits left over
+
+    uint32_t buf = 0;
+    int bits = 0;
+    size_t o = 0;
+
+    for (size_t i = 0; i < in_len; i++) {
+        // look the char up in the same B32[] that b32enc writes from, so the
+        // two directions can never drift apart. tolower: a resolver may
+        // re-case the qname, and the suffix is compared case-insensitively
+        // too - an uppercased payload must not turn into a FORMERR
+        // c == 0 matters: strchr(B32, 0) hits the terminator at index 32
+        unsigned char lc = (unsigned char)tolower(in[i]);
+        const char *hit = lc != '\0' ? strchr(B32, lc) : NULL;
+        if (!hit) {
+            return -1;
+        }
+
+        // push 5 bits in (buf << 5) and OR the value of this char onto it
+        buf = (buf << 5) | (uint32_t)(hit - B32);
+        bits += 5;
+
+        // emit every time 8 bits are in: the oldest 8 bits sit at the top
+        if (bits >= 8) {
+            // payload buffer is MAXPAYLOAD wide, checked before every emit
+            if (o >= cap) {
+                return -1;
+            }
+
+            // buf >> (bits - 8): move the oldest 8 bits to the right
+            // & 0xFF: only the lowest 8 bits of that shift are the byte
+            out[o++] = (unsigned char)((buf >> (bits - 8)) & 0xFF);
+            bits -= 8;
+        }
+    }
+
+    // leftover 1..4 bits are the zero padding of the truncated final block,
+    // they never form a whole byte and are thrown away here
+
+    return (ssize_t)o;
 }
 
 void send_error(int fd, const unsigned char *q, uint8_t rcode,

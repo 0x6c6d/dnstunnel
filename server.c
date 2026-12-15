@@ -16,6 +16,16 @@ static const char *const SUFFIX[] = {"t", "htons", "de"};
 // byte = 2^8, base32 = 2^5
 #define MAXB32 ((MAXPAYLOAD * 8 + 4) / 5) // 234: round the last block up
 
+// 512 byte limit without EDNS(0), see the gotchas at the bottom
+#define MAXRESP 512
+// 512: 12 header + up to 255+4 question + 12 answer fixed (name ptr 2,
+// type 2, class 2, ttl 4, rdlength 2) + 1 txt length byte + 224 data = 508
+#define MAXTXT 224
+
+// ttl 60: low enough that a resolver does not cache the answer and stall
+// the next message, high enough to be a legal record
+#define TTL 60
+
 static void usage(const char *program) {
     fprintf(stderr, "usage: %s [port:optional]\n", program);
 }
@@ -41,7 +51,7 @@ static int label_eq(const unsigned char *pkt, const label_t *l, const char *s) {
 }
 
 int main(int argc, char *argv[]) {
-    unsigned char q[512], b32[MAXB32], *p = q;
+    unsigned char q[512], b32[MAXB32], payload[MAXPAYLOAD], *p = q;
 
     int port = 5353;
     if (argc > 2) {
@@ -175,8 +185,8 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        // the last three labels are the suffix in wire order, so start SUFFIXLEN
-        // slots before the end and compare forwards
+        // the last three labels are the suffix in wire order, so start
+        // SUFFIXLEN slots before the end and compare forwards
         int bad = 0;
         for (size_t i = 0; i < SUFFIXLEN; i++) {
             label_t *l = &qname.items[qname.count - SUFFIXLEN + i];
@@ -222,6 +232,62 @@ int main(int argc, char *argv[]) {
         }
 
         printf("payload: %.*s (%zu chars)\n", (int)b32_len, b32, b32_len);
+
+        // base32 back to the bytes the client sent: MAXPAYLOAD is the cap,
+        // b32dec refuses to emit past it instead of overrunning payload
+        ssize_t plen_dec = b32dec(b32, b32_len, payload, sizeof(payload));
+        if (plen_dec < 0) {
+            // char outside a-z2-7, or decoding would exceed MAXPAYLOAD
+            fprintf(stderr, "payload is not valid base32\n");
+            send_error(fd, q, 1, &peer, plen); // FORMERR
+            continue;
+        }
+
+        // decoded bytes are binary, no %s: they may contain 0x00 and any
+        // other non printable byte, so print hex and the length
+        printf("decoded: %zd bytes | ", plen_dec);
+        for (ssize_t i = 0; i < plen_dec; i++) {
+            printf("%02x", payload[i]);
+        }
+        printf(" | %.*s\n", (int)plen_dec, payload);
+
+        // ---------------------------------------------------------------
+        // step 7: decide what goes back
+        // ---------------------------------------------------------------
+        // header flags for the answer:
+        //   0x8400 = QR=1 (this is a reply), AA=1 (we are authoritative
+        //            for t.htons.de), everything else 0
+        //   RD is echoed from the request, RA=0 (we are no recursive
+        //   resolver), opcode is echoed too - opcode is 0 here, the
+        //   NOTIMP path above already caught everything else
+        //   RCODE stays 0 (NOERROR): the question was answered
+        uint16_t flags = 0x8400 | (q[2] & 0x01); // RD echoed, QR+AA set
+
+        // TXT content: what the client gets back. Minimum viable = any
+        // text, so echo the decoded payload bytes (payload/text_len); the
+        // client only needs a non-empty TXT to prove the tunnel works.
+        // text_len = how many bytes go into the answer, cut at MAXTXT if a
+        // payload ever grows past what still fits in 512 bytes
+        size_t text_len = (size_t)plen_dec;
+        uint8_t tc = 0;
+
+        // one TXT character string is at most 255 bytes, and the whole
+        // response must not cross MAXRESP. MAXTXT (224) already keeps the
+        // response under 512 - the split into several character strings
+        // is step 8's job
+        if (text_len > MAXTXT) {
+            text_len = MAXTXT;
+        }
+
+        // sanity: the answer cannot be built at all if even the fixed
+        // part plus the echoed question would not fit - flip TC and drop
+        // the answer section instead of sending a malformed packet
+        size_t question_len = qname.end + 4 - 12; // qname + QTYPE + QCLASS
+        if (12 + question_len + 12 + 1 + text_len > MAXRESP) {
+            tc = 1; // truncated: header + question only, ANCOUNT 0
+        }
+
+        printf("answer: ttl=%d tc=%d text=%zu bytes\n", TTL, tc, text_len);
     }
 
     return 0;
@@ -249,29 +315,6 @@ int main(int argc, char *argv[]) {
  *   - response budget is 512 bytes unless you accept EDNS(0) OPT handling
  *
  * Steps:
- *
- *  3. Parse defensively; every read needs a bounds check before it:
- *     - datagram shorter than 12 bytes: no header, drop it
- *     - verify QR == 0 and opcode == 0, otherwise build NOTIMP
- *     - QDCOUNT must be exactly 1, otherwise FORMERR
- *     - ANCOUNT/NSCOUNT/ARCOUNT: ignore the trailing sections if non-zero,
- *       only skip them if you care about EDNS
- *     - walk the QNAME label by label: len byte 1..63, advance len+1, stop at
- *       0x00, count the encoded bytes and abort on overflow, on a length above
- *       63, or when the 255-byte QNAME limit / 12+255 datagram bound is hit
- *     - after the root label you need 4 more bytes for QTYPE/QCLASS, else
- *       FORMERR; require TXT/IN and answer REFUSED for anything else
- *
- *  4. Strip and verify the suffix inside the label list, case-insensitively
- *     (DNS names are case-insensitive, so compare with tolower and leave the
- *     client's case untouched): the last four labels must be t, htons, de, ""
- *     (root). Everything before that is the tunnel payload. If the suffix does
- *     not match, this is not our zone: build REFUSED or forward it.
- *
- *  5. Concatenate the payload labels (length bytes removed) into a scratch
- *     buffer of at least 235 bytes, remembering the true length. Remember:
- *     base32 bloat is 8/5, so 146 payload bytes become 234 characters; a
- *     too-small scratch buffer here is the classic overflow bug.
  *
  *  6. Base32-decode into a payload buffer of at least MAXPAYLOAD (146) bytes:
  *     map a-z to 0..25 and 2-7 to 26..31, reject anything else (FORMERR),
